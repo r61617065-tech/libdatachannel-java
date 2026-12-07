@@ -13,7 +13,7 @@ jobs:
       - name: Install build deps & BDS runtime libs
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake git build-essential xz-utils \
+          sudo apt-get install -y cmake git build-essential xz-utils musl-tools \
             libcurl4t64 libssl3t64 zlib1g ca-certificates
 
       - name: Build Box64 (ARM64 Dynarec)
@@ -23,45 +23,187 @@ jobs:
           cmake --build build -j"$(nproc)"
           strip build/box64
 
-      - name: Build Android SIGSYS->ENOSYS Seccomp Shim
+      - name: Build Static ARM64 Seccomp SIGSYS Supervisor (bds_runner)
         run: |
-          cat << 'SHIM_EOF' > android_seccomp_shim.c
+          cat << 'RUNNER_EOF' > bds_runner.c
           #define _GNU_SOURCE
+          #include <elf.h>
           #include <errno.h>
           #include <signal.h>
+          #include <stdint.h>
           #include <stdio.h>
-          #include <ucontext.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ptrace.h>
+          #include <sys/uio.h>
+          #include <sys/wait.h>
           #include <unistd.h>
 
-          static void android_sigsys_handler(int sig, siginfo_t *info, void *ucontext) {
-              (void)sig;
-              if (!info || !ucontext) return;
-              ucontext_t *uc = (ucontext_t *)ucontext;
-              uc->uc_mcontext.regs[0] = (unsigned long long)(long)(-ENOSYS);
+          #ifndef NT_PRSTATUS
+          #define NT_PRSTATUS 1
+          #endif
+          #ifndef PTRACE_O_EXITKILL
+          #define PTRACE_O_EXITKILL 0x00100000
+          #endif
+          #ifndef __WALL
+          #define __WALL 0x40000000
+          #endif
+
+          struct arm64_pt_regs {
+              uint64_t regs[31];
+              uint64_t sp;
+              uint64_t pc;
+              uint64_t pstate;
+          };
+
+          static volatile sig_atomic_t g_child_pid = 0;
+
+          static void forward_term(int sig) {
+              pid_t p = (pid_t)g_child_pid;
+              if (p > 0) kill(p, sig);
           }
 
-          __attribute__((constructor(101)))
-          static void android_seccomp_shim_init(void) {
-              sigset_t set;
-              sigemptyset(&set);
-              sigaddset(&set, SIGSYS);
-              sigprocmask(SIG_UNBLOCK, &set, NULL);
+          static pid_t known_tids[4096];
+          static int tid_has(pid_t tid) {
+              for (int i = 0; i < 4096; i++) if (known_tids[i] == tid) return 1;
+              return 0;
+          }
+          static void tid_add(pid_t tid) {
+              if (tid_has(tid)) return;
+              for (int i = 0; i < 4096; i++) {
+                  if (known_tids[i] == 0) { known_tids[i] = tid; return; }
+              }
+          }
+          static void tid_del(pid_t tid) {
+              for (int i = 0; i < 4096; i++) if (known_tids[i] == tid) known_tids[i] = 0;
+          }
 
-              struct sigaction sa;
-              sa.sa_sigaction = android_sigsys_handler;
-              sigemptyset(&sa.sa_mask);
-              sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
-              sigaction(SIGSYS, &sa, NULL);
+          static uint64_t seen_syscalls[64];
+          static int seen_syscall_count = 0;
+          static void log_syscall_once(uint64_t nr) {
+              for (int i = 0; i < seen_syscall_count; i++) {
+                  if (seen_syscalls[i] == nr) return;
+              }
+              if (seen_syscall_count < 64) seen_syscalls[seen_syscall_count++] = nr;
+              fprintf(stderr, "[BDS Runner] Caught SIGSYS on syscall #%llu -> returning -ENOSYS\n",
+                      (unsigned long long)nr);
+              fflush(stderr);
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) {
+                  fprintf(stderr, "Usage: bds_runner <program> [args...]\n");
+                  return 2;
+              }
 
               setvbuf(stdout, NULL, _IONBF, 0);
               setvbuf(stderr, NULL, _IONBF, 0);
-              (void)write(2, "[BDS Shim] Android SIGSYS->ENOSYS handler active\n", 49);
-          }
-          SHIM_EOF
 
-          gcc -shared -fPIC -O2 -Wall -Wextra android_seccomp_shim.c -o libandroid_seccomp_shim.so
-          strip --strip-unneeded libandroid_seccomp_shim.so
-          ls -lh libandroid_seccomp_shim.so
+              pid_t child = fork();
+              if (child < 0) {
+                  perror("[BDS Runner] fork failed");
+                  return 1;
+              }
+              if (child == 0) {
+                  if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0) {
+                      perror("[BDS Runner] PTRACE_TRACEME failed");
+                      _exit(126);
+                  }
+                  raise(SIGSTOP);
+                  execv(argv[1], &argv[1]);
+                  perror("[BDS Runner] execv failed");
+                  _exit(127);
+              }
+
+              g_child_pid = child;
+              struct sigaction sa;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_handler = forward_term;
+              sa.sa_flags = SA_RESTART;
+              sigaction(SIGTERM, &sa, NULL);
+              sigaction(SIGINT, &sa, NULL);
+
+              int status = 0;
+              if (waitpid(child, &status, 0) < 0 || !WIFSTOPPED(status)) {
+                  fprintf(stderr, "[BDS Runner] Initial tracee stop failed\n");
+                  return 1;
+              }
+
+              tid_add(child);
+              unsigned long opts = PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK
+                                 | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXEC
+                                 | PTRACE_O_EXITKILL;
+              if (ptrace(PTRACE_SETOPTIONS, child, 0, (void *)opts) < 0) {
+                  opts &= ~((unsigned long)PTRACE_O_EXITKILL);
+                  ptrace(PTRACE_SETOPTIONS, child, 0, (void *)opts);
+              }
+
+              fprintf(stderr, "[BDS Runner] Seccomp SIGSYS supervisor active (native PTRACE_CONT)\n");
+              fflush(stderr);
+              ptrace(PTRACE_CONT, child, 0, 0);
+
+              int main_exit_code = 0;
+              while (1) {
+                  pid_t tid = waitpid(-1, &status, __WALL);
+                  if (tid < 0) {
+                      if (errno == EINTR) continue;
+                      if (errno == ECHILD) break;
+                      break;
+                  }
+
+                  if (WIFEXITED(status)) {
+                      tid_del(tid);
+                      if (tid == child) main_exit_code = WEXITSTATUS(status);
+                      continue;
+                  }
+                  if (WIFSIGNALED(status)) {
+                      tid_del(tid);
+                      if (tid == child) {
+                          int s = WTERMSIG(status);
+                          main_exit_code = 128 + s;
+                          fprintf(stderr, "[BDS Runner] Process killed by signal %d\n", s);
+                          fflush(stderr);
+                      }
+                      continue;
+                  }
+                  if (!WIFSTOPPED(status)) continue;
+
+                  int sig = WSTOPSIG(status);
+                  unsigned int event = (unsigned int)status >> 16;
+
+                  if (sig == SIGTRAP && (event == PTRACE_EVENT_CLONE
+                          || event == PTRACE_EVENT_FORK
+                          || event == PTRACE_EVENT_VFORK
+                          || event == PTRACE_EVENT_EXEC)) {
+                      sig = 0;
+                  } else if (sig == SIGSTOP && !tid_has(tid)) {
+                      tid_add(tid);
+                      sig = 0;
+                  } else if (sig == SIGSYS) {
+                      struct arm64_pt_regs regs;
+                      struct iovec iov;
+                      iov.iov_base = &regs;
+                      iov.iov_len = sizeof(regs);
+                      if (ptrace(PTRACE_GETREGSET, tid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == 0) {
+                          log_syscall_once(regs.regs[8]);
+                          regs.regs[0] = (uint64_t)(int64_t)(-ENOSYS);
+                          ptrace(PTRACE_SETREGSET, tid, (void *)(uintptr_t)NT_PRSTATUS, &iov);
+                      }
+                      sig = 0;
+                  }
+
+                  ptrace(PTRACE_CONT, tid, 0, (void *)(uintptr_t)sig);
+              }
+
+              return main_exit_code;
+          }
+          RUNNER_EOF
+
+          musl-gcc -static -O2 -Wall -Wextra bds_runner.c -o bds_runner
+          strip bds_runner
+          ./bds_runner /bin/echo "bds_runner smoke test OK"
+          file bds_runner
+          ls -lh bds_runner
 
       - name: Package Ubuntu 24.04 BDS Overlay
         run: |
@@ -71,9 +213,8 @@ jobs:
                    overlay/etc/ssl/certs
 
           cp build/box64 overlay/usr/local/bin/box64
-          chmod 755 overlay/usr/local/bin/box64
-          cp libandroid_seccomp_shim.so overlay/usr/lib/bds-libs/libandroid_seccomp_shim.so
-          chmod 755 overlay/usr/lib/bds-libs/libandroid_seccomp_shim.so
+          cp bds_runner overlay/usr/local/bin/bds_runner
+          chmod 755 overlay/usr/local/bin/box64 overlay/usr/local/bin/bds_runner
 
           if [ -d box64/x64lib ]; then
             cp -a box64/x64lib/* overlay/usr/lib/box64-x86_64-linux-gnu/
@@ -118,5 +259,5 @@ jobs:
             gh release create bds-runtime-v1 box64-ubuntu24-arm64-overlay.tar.xz \
               -R "${{ github.repository }}" \
               --title "BDS Ubuntu 24.04 ARM64 Box64 Overlay" \
-              --notes "Prebuilt ARM64 Dynarec Box64 + Ubuntu 24.04 libcurl/libssl/certs + Android SIGSYS shim for Bedrock Dedicated Server."
+              --notes "Prebuilt ARM64 Dynarec Box64 + Ubuntu 24.04 libs + static bds_runner SIGSYS supervisor."
           fi
